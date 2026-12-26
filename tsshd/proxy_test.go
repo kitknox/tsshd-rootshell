@@ -323,6 +323,12 @@ type idleFrontend struct {
 
 func (c *idleFrontend) start(proxy *serverProxy) {}
 
+func isAuthenticated(proxy *clientProxy, packet []byte) bool {
+	var serial atomic.Uint64
+	serial.Store(proxy.serialNumber)
+	return proxy.isAuthSuccessful(packet, &serial)
+}
+
 func TestProxy_ClientHello(t *testing.T) {
 	info := &ServerInfo{}
 	server, err := startServerProxy(&tsshdArgs{KCP: true}, info, &idleFrontend{})
@@ -343,7 +349,7 @@ func TestProxy_ClientHello(t *testing.T) {
 		defer func() { _ = clientConn.Close() }()
 		defer func() { _ = serverConn.Close() }()
 
-		go func() { _ = proxy.sendAuthPacket(context.Background(), &tcpServerConn{clientConn}) }()
+		go func() { _ = proxy.sendAuthPacket(context.Background(), &tcpServerConn{clientConn}, proxy.serialNumber) }()
 
 		buf := make([]byte, 128)
 		n, err := recvUdpPacket(serverConn, buf)
@@ -366,7 +372,7 @@ func TestProxy_ClientHello(t *testing.T) {
 	legacyClient := newClient(2)
 	legacyHello := authenticate(legacyClient)
 	require.Equal(t, &clientHello{}, legacyHello)
-	require.True(t, legacyClient.isAuthSuccessful(acknowledge(legacyHello)))
+	require.True(t, isAuthenticated(legacyClient, acknowledge(legacyHello)))
 
 	// A newer client never negotiates more than the server supports.
 	require.Equal(t, kTsshdProtocol, authenticate(newClient(kTsshdProtocol+1)).protoVersion)
@@ -379,7 +385,7 @@ func TestProxy_ClientHello(t *testing.T) {
 	// The first authentication decides, and may be repeated when reconnecting.
 	require.True(t, server.acceptClientHello(server.soleClient, hello))
 	require.True(t, server.acceptClientHello(server.soleClient, authenticate(client)))
-	require.True(t, client.isAuthSuccessful(acknowledge(hello)))
+	require.True(t, isAuthenticated(client, acknowledge(hello)))
 
 	// Another client started with the same server info has the same client ID
 	// and starts with the same serial number, but must not take over.
@@ -391,9 +397,9 @@ func TestProxy_ClientHello(t *testing.T) {
 
 	// An acknowledgment sent to the first client must not convince the other
 	// one that it has been authenticated.
-	require.False(t, otherClient.isAuthSuccessful(acknowledge(hello)))
-	require.False(t, otherClient.isAuthSuccessful(acknowledge(legacyHello)))
-	require.False(t, legacyClient.isAuthSuccessful(acknowledge(hello)))
+	require.False(t, isAuthenticated(otherClient, acknowledge(hello)))
+	require.False(t, isAuthenticated(otherClient, acknowledge(legacyHello)))
+	require.False(t, isAuthenticated(legacyClient, acknowledge(hello)))
 
 	// The KCP traffic keys belong to the client that authenticated first.
 	newCrypto := func(proxy *clientProxy) *rotatingCrypto {

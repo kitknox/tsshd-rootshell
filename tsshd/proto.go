@@ -559,7 +559,7 @@ func newKcpClient(opts *UdpClientOptions, client *SshUdpClient, udpConn net.Pack
 		return nil, fmt.Errorf("new rotating crypto failed: %w", err)
 	}
 	if client != nil && client.clientProxy.kcpAliveCheck {
-		crypto.onPacketAccepted = client.clientProxy.serverChecker.updateNow
+		crypto.onPacketAccepted = client.clientProxy.serverHeard
 	}
 	block := kcp.NewAEADCrypt(crypto)
 

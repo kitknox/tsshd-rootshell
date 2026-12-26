@@ -336,6 +336,8 @@ type timeoutChecker struct {
 	updateNowChan        chan struct{}
 	updateTimeChan       chan int64
 	timeoutEventChan     chan struct{}
+	expireChan           chan chan struct{}
+	expiredAt            int64 // wall clock in milliseconds, used by handleEvent only
 	heartbeatTimeout     time.Duration
 	timeoutCallbacks     []func()
 	reconnectedCallbacks []func()
@@ -347,6 +349,7 @@ func newTimeoutChecker(heartbeatTimeout time.Duration) *timeoutChecker {
 		updateNowChan:    make(chan struct{}, 1),
 		updateTimeChan:   make(chan int64, 2),
 		timeoutEventChan: make(chan struct{}),
+		expireChan:       make(chan chan struct{}),
 		heartbeatTimeout: heartbeatTimeout,
 	}
 	tc.lastAliveTime.Store(time.Now().UnixMilli())
@@ -407,6 +410,17 @@ func (tc *timeoutChecker) updateNow() {
 func (tc *timeoutChecker) updateTime(msec int64) {
 	select {
 	case tc.updateTimeChan <- msec:
+	case <-tc.closeChan:
+	}
+}
+
+// expire enters the timeout state now, whatever the last alive time says. Only
+// a sign of life from after it ends that state.
+func (tc *timeoutChecker) expire() {
+	done := make(chan struct{})
+	select {
+	case tc.expireChan <- done:
+		<-done
 	case <-tc.closeChan:
 	}
 }
@@ -479,10 +493,21 @@ func (tc *timeoutChecker) handleEvent() {
 	setReconnected := func() {
 		if tc.timeoutFlag.Load() {
 			tc.timeoutFlag.Store(false)
+			tc.expiredAt = 0
 			if ch := tc.reconnectedCh.Swap(nil); ch != nil && *ch != nil {
 				close(*ch)
 			}
 			go tc.notifyReconnected()
+		}
+	}
+	setTimeout := func() {
+		if !tc.timeoutFlag.Load() {
+			newCh := make(chan struct{})
+			if oldCh := tc.reconnectedCh.Swap(&newCh); oldCh != nil && *oldCh != nil {
+				close(*oldCh)
+			}
+			tc.timeoutFlag.Store(true)
+			go tc.notifyTimeout()
 		}
 	}
 
@@ -494,21 +519,27 @@ func (tc *timeoutChecker) handleEvent() {
 		case msec := <-tc.updateTimeChan:
 			if msec > tc.lastAliveTime.Load() {
 				tc.lastAliveTime.Store(msec)
+				// An answer to a heartbeat sent earlier came over the old path. An
+				// expiry in the future means that the clock was set back.
+				if msec < tc.expiredAt && tc.expiredAt <= time.Now().UnixMilli() {
+					continue
+				}
 				if time.UnixMilli(msec).Add(tc.heartbeatTimeout).After(time.Now()) {
 					setReconnected()
 				}
 			}
 		case <-tc.timeoutEventChan:
 			if time.UnixMilli(tc.lastAliveTime.Load()).Add(tc.heartbeatTimeout).Before(time.Now()) {
-				if !tc.timeoutFlag.Load() {
-					newCh := make(chan struct{})
-					if oldCh := tc.reconnectedCh.Swap(&newCh); oldCh != nil && *oldCh != nil {
-						close(*oldCh)
-					}
-					tc.timeoutFlag.Store(true)
-					go tc.notifyTimeout()
-				}
+				setTimeout()
 			}
+		case done := <-tc.expireChan:
+			select {
+			case <-tc.updateNowChan: // from before
+			default:
+			}
+			tc.expiredAt = time.Now().UnixMilli()
+			setTimeout()
+			close(done)
 		case <-tc.closeChan:
 			return
 		}

@@ -167,6 +167,7 @@ type clientProxy struct {
 	backendConn   atomic.Pointer[serverConnHolder]
 	backendMutex  sync.Mutex
 	backendCond   *sync.Cond
+	readConn      *serverConnHolder // where the last packet came from, guarded by backendMutex
 	proxyMode     string
 	serverNet     string
 	serverAddr    string
@@ -200,7 +201,15 @@ type cumulativeTraffic struct {
 	recvBytes   atomic.Uint64
 }
 
+// closeLater closes a connection that nothing waits for. Through a relay, close
+// sends a last frame, which takes up to 30 seconds if the relay does not answer.
+func closeLater(conn io.Closer) {
+	go func() { _ = conn.Close() }()
+}
+
 func (p *clientProxy) clearBackendConn(oldConn *serverConnHolder) {
+	p.backendMutex.Lock()
+	defer p.backendMutex.Unlock()
 	if oldConn != nil {
 		if !p.backendConn.CompareAndSwap(oldConn, nil) {
 			oldConn = nil
@@ -210,7 +219,7 @@ func (p *clientProxy) clearBackendConn(oldConn *serverConnHolder) {
 	}
 
 	if oldConn != nil {
-		_ = oldConn.Close()
+		closeLater(oldConn)
 	}
 }
 
@@ -253,7 +262,7 @@ func (p *clientProxy) renewTransportPath(ctx context.Context, proxyClient *SshUd
 	p.backendMutex.Lock()
 	if p.closed.Load() {
 		p.backendMutex.Unlock()
-		_ = conn.Close()
+		closeLater(conn)
 		return errors.New("client proxy closed")
 	}
 	p.backendConn.Store(conn)
@@ -289,6 +298,10 @@ func (p *clientProxy) renewTransportPath(ctx context.Context, proxyClient *SshUd
 
 	if p.client.protoClient != nil {
 		p.client.protoClient.reset()
+		// An idle server says nothing until it is asked.
+		if p.client.wake != nil {
+			poke(p.client.wake.aliveCh)
+		}
 	}
 
 	// Block until reconnection is confirmed by the arrival of valid QUIC/KCP packets,
@@ -407,23 +420,27 @@ func (p *clientProxy) renewTcpPath(ctx context.Context, proxyClient *SshUdpClien
 		return nil, err
 	}
 
-	if err := p.sendAuthPacket(ctx, conn); err != nil {
-		_ = conn.Close()
+	if err := p.sendAuthPacket(ctx, conn, p.serialNumber); err != nil {
+		closeLater(conn)
 		return nil, err
 	}
+
+	var serial atomic.Uint64
+	serial.Store(p.serialNumber)
+	defer func() { p.serialNumber = serial.Load() }()
 
 	buffer := make([]byte, 256)
 	n, err := doWithContext(ctx, func() (int, error) { return conn.Read(buffer) })
 	if err != nil {
-		_ = conn.Close()
+		closeLater(conn)
 		return nil, fmt.Errorf("recv auth packet failed: %v", err)
 	}
 
-	if !p.isAuthSuccessful(buffer[:n]) {
-		_ = conn.Close()
+	if !p.isAuthSuccessful(buffer[:n], &serial) {
+		closeLater(conn)
 		return nil, errors.New("proxy auth failed")
 	}
-	p.client.debug("serial number [%d] auth success", p.serialNumber)
+	p.client.debug("serial number [%d] auth success", serial.Load())
 
 	return conn, nil
 }
@@ -480,6 +497,11 @@ func (p *clientProxy) renewUdpPath(ctx context.Context, proxyClient *SshUdpClien
 		conn = &serverConnHolder{&udpServerConn{udpConn}}
 	}
 
+	// The reader can outlive this attempt, so it has a serial number of its own.
+	var serial atomic.Uint64
+	serial.Store(p.serialNumber)
+	defer func() { p.serialNumber = serial.Load() }()
+
 	done := make(chan error, 1)
 	go func() {
 		buffer := make([]byte, 256)
@@ -489,8 +511,8 @@ func (p *clientProxy) renewUdpPath(ctx context.Context, proxyClient *SshUdpClien
 				done <- fmt.Errorf("read auth packet failed: %v", err)
 				return
 			}
-			if p.isAuthSuccessful(buffer[:n]) {
-				p.client.debug("serial number [%d] auth success", p.serialNumber)
+			if p.isAuthSuccessful(buffer[:n], &serial) {
+				p.client.debug("serial number [%d] auth success", serial.Load())
 				done <- nil
 				return
 			}
@@ -500,8 +522,8 @@ func (p *clientProxy) renewUdpPath(ctx context.Context, proxyClient *SshUdpClien
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
-	if err := p.sendAuthPacket(ctx, conn); err != nil {
-		_ = conn.Close()
+	if err := p.sendAuthPacket(ctx, conn, serial.Load()); err != nil {
+		closeLater(conn)
 		return nil, fmt.Errorf("send auth packet failed: %v", err)
 	}
 
@@ -509,26 +531,26 @@ func (p *clientProxy) renewUdpPath(ctx context.Context, proxyClient *SshUdpClien
 		select {
 		case err := <-done:
 			if err != nil {
-				_ = conn.Close()
+				closeLater(conn)
 				return nil, err
 			}
 			return conn, nil
 		case <-ticker.C:
-			if err := p.sendAuthPacket(ctx, conn); err != nil {
-				_ = conn.Close()
+			if err := p.sendAuthPacket(ctx, conn, serial.Load()); err != nil {
+				closeLater(conn)
 				return nil, fmt.Errorf("send auth packet failed: %v", err)
 			}
 		case <-ctx.Done():
-			_ = conn.Close()
+			closeLater(conn)
 			return nil, fmt.Errorf("renew path to [%s] [%s] failed: %v", p.serverNet, p.serverAddr, ctx.Err())
 		}
 	}
 }
 
-func (p *clientProxy) sendAuthPacket(ctx context.Context, conn PacketConn) error {
+func (p *clientProxy) sendAuthPacket(ctx context.Context, conn PacketConn, serialNumber uint64) error {
 	data := make([]byte, 16, 20+kClientNonceSize)
 	binary.BigEndian.PutUint64(data[0:8], p.clientID)
-	binary.BigEndian.PutUint64(data[8:16], p.serialNumber)
+	binary.BigEndian.PutUint64(data[8:16], serialNumber)
 	if p.client.protoVersion >= 3 {
 		// Announce the protocol version and the client nonce, so that the
 		// server knows how the following KCP packets are protected before the
@@ -543,7 +565,8 @@ func (p *clientProxy) sendAuthPacket(ctx context.Context, conn PacketConn) error
 	return conn.WriteWithContext(ctx, buf)
 }
 
-func (p *clientProxy) isAuthSuccessful(buf []byte) bool {
+// isAuthSuccessful raises serial if the server has seen a higher one.
+func (p *clientProxy) isAuthSuccessful(buf []byte, serial *atomic.Uint64) bool {
 	data := aesDecrypt(p.cipherBlock, buf)
 	if p.client.protoVersion >= 3 {
 		// The server echoes the client nonce, so that an acknowledgment
@@ -559,11 +582,30 @@ func (p *clientProxy) isAuthSuccessful(buf []byte) bool {
 		return false
 	}
 	serialNumber := binary.BigEndian.Uint64(data[8:16])
-	if serialNumber > p.serialNumber {
-		p.serialNumber = serialNumber
+	if serialNumber > serial.Load() {
+		serial.Store(serialNumber)
 		return false
 	}
-	return p.serialNumber == serialNumber
+	return serial.Load() == serialNumber
+}
+
+// acceptRead reports whether conn, which a packet was just read from, is still
+// in use. A read that was under way can complete after conn has been replaced.
+func (p *clientProxy) acceptRead(conn *serverConnHolder) bool {
+	p.backendMutex.Lock()
+	defer p.backendMutex.Unlock()
+	p.readConn = conn
+	return p.backendConn.Load() == conn
+}
+
+// serverHeard records that the packet read last is a sign of life, unless its
+// connection has been given up meanwhile. The lock puts it before or after that.
+func (p *clientProxy) serverHeard() {
+	p.backendMutex.Lock()
+	defer p.backendMutex.Unlock()
+	if p.readConn != nil && p.readConn == p.backendConn.Load() {
+		p.serverChecker.updateNow()
+	}
 }
 
 func (p *clientProxy) ReadFrom(buf []byte) (int, net.Addr, error) {
@@ -581,8 +623,11 @@ func (p *clientProxy) ReadFrom(buf []byte) (int, net.Addr, error) {
 				continue
 			}
 
+			if !p.acceptRead(conn) {
+				continue
+			}
 			if !p.kcpAliveCheck {
-				p.serverChecker.updateNow()
+				p.serverHeard()
 			}
 
 			p.cumTraffic.recvPackets.Add(1)

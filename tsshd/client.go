@@ -96,6 +96,7 @@ type SshUdpClient struct {
 	needLogHeartbeat     atomic.Bool
 	keepPendingInput     atomic.Bool
 	shouldPauseReconnect func() (bool, string)
+	wake                 *wakeState
 }
 
 // UdpClientOptions contains all configuration parameters required to create and initialize a new SshUdpClient
@@ -180,6 +181,7 @@ func NewSshUdpClient(opts *UdpClientOptions) (udpClient *SshUdpClient, err error
 		shouldPauseReconnect: opts.ShouldPauseReconnect,
 		busClosed:            make(chan struct{}),
 		activeAckChan:        make(chan int64, 1),
+		wake:                 newWakeState(),
 	}
 	defer func() {
 		if err != nil {
@@ -421,7 +423,7 @@ func (c *SshUdpClient) newStream(ctx context.Context, cmd string, initFn func(St
 
 	defer func() {
 		if err != nil && stream != nil {
-			_ = stream.Close()
+			closeLater(stream)
 			stream = nil
 		}
 	}()
@@ -430,6 +432,10 @@ func (c *SshUdpClient) newStream(ctx context.Context, cmd string, initFn func(St
 		err = fmt.Errorf("stream [%s] set deadline failed: %w", cmd, err)
 		return
 	}
+	// The deadline alone would keep a canceled caller waiting.
+	opened := stream
+	stop := context.AfterFunc(ctx, func() { _ = opened.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
 
 	if err = sendCommand(stream, cmd); err != nil {
 		err = fmt.Errorf("send command [%s] failed: %w", cmd, err)
@@ -446,6 +452,10 @@ func (c *SshUdpClient) newStream(ctx context.Context, cmd string, initFn func(St
 		}
 	}
 
+	if !stop() {
+		err = fmt.Errorf("new stream [%s] failed: %w", cmd, ctx.Err())
+		return
+	}
 	if err = stream.SetDeadline(time.Time{}); err != nil {
 		err = fmt.Errorf("stream [%s] clear deadline failed: %w", cmd, err)
 		return
@@ -579,7 +589,7 @@ func (c *SshUdpClient) dialUDP(network, addr string, ctx context.Context, datagr
 
 	if err != nil {
 		if conn != nil {
-			_ = conn.Close()
+			closeLater(conn)
 		}
 		return nil, err
 	}
@@ -735,6 +745,8 @@ func (c *SshUdpClient) WaitUntilReconnected() error {
 func (c *SshUdpClient) tryToReconnect() {
 	c.reconnectMutex.Lock()
 	defer c.reconnectMutex.Unlock()
+	c.wake.begin()
+	defer c.wake.end()
 
 	// If UDP packets from the server are still being received,
 	// the heartbeat timeout may be caused by temporary traffic bursts,
@@ -742,17 +754,25 @@ func (c *SshUdpClient) tryToReconnect() {
 	//
 	// Wait until server UDP packets actually time out.
 	// If the heartbeat is still timed out by then, initiate a reconnection.
-	for !c.clientProxy.serverChecker.isTimeout() {
+	forced := c.wake.takeForced()
+	for !forced && !c.clientProxy.serverChecker.isTimeout() {
 		if !c.activeChecker.isTimeout() {
 			c.debug("heartbeat timeout was transient, reconnect canceled")
 			return
 		}
-		time.Sleep(min(c.intervalTime, 1*time.Second))
+		c.wake.pause(min(c.intervalTime, 1*time.Second))
+		forced = c.wake.takeForced()
+	}
+	if forced {
+		// Only the new path counts as an answer.
+		c.clientProxy.serverChecker.expire()
 	}
 
 	if c.proxyClient != nil {
 		// prioritize allowing the proxy to reconnect first
-		time.Sleep(min(c.proxyClient.intervalTime, 1*time.Second))
+		if !forced {
+			c.wake.pause(min(c.proxyClient.intervalTime, 1*time.Second))
+		}
 
 		// wait for the proxy to reconnect first
 		if c.proxyClient.activeChecker.isTimeout() {
@@ -769,7 +789,7 @@ func (c *SshUdpClient) tryToReconnect() {
 				err := fmt.Errorf("reconnect paused: %s", reason)
 				c.debug("%s", err.Error())
 				c.reconnectError.Store(&err)
-				time.Sleep(3 * time.Second)
+				c.wake.pause(3 * time.Second)
 				continue
 			}
 		}
@@ -785,15 +805,17 @@ func (c *SshUdpClient) tryToReconnect() {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), c.connectTimeout)
+		c.wake.beginAttempt(cancel)
 		err := c.clientProxy.renewTransportPath(ctx, c.proxyClient)
 		cancel()
 		if err != nil {
+			c.wake.endAttempt()
 			if c.IsClosed() {
 				return
 			}
 			c.debug("reconnect failed: %v", err)
 			c.reconnectError.Store(&err)
-			time.Sleep(min(c.intervalTime, 10*time.Second)) // don't reconnect too frequently
+			c.wake.pause(min(c.intervalTime, 10*time.Second)) // don't reconnect too frequently
 			continue
 		}
 
@@ -803,9 +825,13 @@ func (c *SshUdpClient) tryToReconnect() {
 		// After a successful reconnection, activeChecker.isTimeout() does not immediately become false.
 		// We wait here until the heartbeat normalizes (activeChecker.isTimeout() == false).
 		for {
-			time.Sleep(min(c.intervalTime, 1*time.Second))
+			c.wake.pause(min(c.intervalTime, 1*time.Second))
 			if !c.activeChecker.isTimeout() {
 				return
+			}
+			if c.wake.takeForced() {
+				c.clientProxy.serverChecker.expire()
+				break
 			}
 			// If the connection drops again while waiting (serverChecker.isTimeout() == true),
 			// we break the loop to trigger another reconnection attempt.
@@ -828,7 +854,11 @@ func (c *SshUdpClient) keepAlive(intervalTime time.Duration) {
 		client = client.proxyClient
 	}
 
-	for range ticker.C {
+	for {
+		select {
+		case <-ticker.C:
+		case <-c.wake.aliveCh:
+		}
 		if c.IsClosed() {
 			return
 		}
